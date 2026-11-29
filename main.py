@@ -234,7 +234,18 @@ _rate_limiter = _RateLimiter(*_get_rate_limit_config())
 
 
 async def _security_middleware(request: Request, call_next):
-    ip = request.client.host if request.client else "unknown"
+    # Get client IP - check X-Forwarded-For header first (for nginx proxy)
+    x_forwarded_for = request.headers.get("x-forwarded-for")
+    if x_forwarded_for:
+        ip = x_forwarded_for.split(",")[0].strip()
+    else:
+        ip = request.client.host if request.client else "unknown"
+
+    # Health endpoint: only allow localhost access (via SSH tunnel)
+    if request.url.path == "/health" and ip != "127.0.0.1":
+        logging.warning("Blocked external access attempt to /health from IP: %s", ip)
+        return Response(content="Forbidden", status_code=403)
+
     if ip in _BLOCKED_IPS:
         logging.warning("Blocked request from banned IP: %s %s", ip, request.url.path)
         return Response(content="Forbidden", status_code=403)
