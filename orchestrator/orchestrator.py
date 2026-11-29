@@ -1,4 +1,3 @@
-import json
 import logging
 import os
 import subprocess
@@ -42,10 +41,12 @@ QUEUE_DONE_RETENTION_DAYS = int(os.environ.get("SQLITE_QUEUE_DONE_RETENTION_DAYS
 
 
 PIPELINE_TIMEOUTS = {
+    "sharepoint_download": 3 * 3600,
     "arango_sync": 4 * 3600,
     "postgis_pause": 600,
     "rsa_queries": 3.5 * 3600,
     "postgis_resume": 600,
+    "sharepoint_upload": 3 * 3600,
 }
 
 POLL_INTERVAL_SECONDS = 30
@@ -55,12 +56,16 @@ REPORTS_REFRESH_INTERVAL_SECONDS = int(
     os.environ.get("REPORTS_REFRESH_INTERVAL_SECONDS", "3600")
 )
 
+SHAREPOINT_DOWNLOAD_HOUR = int(os.environ.get("SHAREPOINT_DOWNLOAD_HOUR", "1"))
+
 
 class PipelineOrchestrator:
     TIMEOUT_ARANGO = PIPELINE_TIMEOUTS["arango_sync"]
     TIMEOUT_POSTGIS_PAUSE = PIPELINE_TIMEOUTS["postgis_pause"]
     TIMEOUT_RSA = PIPELINE_TIMEOUTS["rsa_queries"]
     TIMEOUT_POSTGIS_RESUME = PIPELINE_TIMEOUTS["postgis_resume"]
+    TIMEOUT_SHAREPOINT_DOWNLOAD = PIPELINE_TIMEOUTS["sharepoint_download"]
+    TIMEOUT_SHAREPOINT_UPLOAD = PIPELINE_TIMEOUTS["sharepoint_upload"]
     POLL_INTERVAL = POLL_INTERVAL_SECONDS
 
     def __init__(self, pipeline: PipelineState):
@@ -75,6 +80,7 @@ class PipelineOrchestrator:
         self._last_reset_date = None
         self._last_prune_date = None
         self._last_reports_refresh = None
+        self._last_download_date = None
 
     def start(self):
         self.running = True
@@ -121,21 +127,14 @@ class PipelineOrchestrator:
             return
 
         if phase == "idle" and status == "completed":
-            self._check_sharepoint_marker()
-        elif phase == "sharepoint_to_drive" and status == "running":
-            self._check_sharepoint_marker()
-        elif phase == "sharepoint_to_drive" and status == "completed":
-            found = self._find_drive_marker("sharepoint_to_drive", "running")
-            if found:
-                running_marker, _ = found
-                self.pipeline.update(
-                    "sharepoint_to_drive", "running", "Nieuwe run marker gedetecteerd"
-                )
-                logging.info("SharePoint marker gedetecteerd: running (nieuwe run)")
-                self._delete_drive_marker(running_marker)
-            else:
-                self._start_drive_download()
-        elif phase == "drive_download" and status == "completed":
+            self._check_sharepoint_download_time()
+        elif phase == "sharepoint_download" and status == "starting":
+            self.pipeline.update(
+                "sharepoint_download", "running", "SharePoint download gestart"
+            )
+        elif phase == "sharepoint_download" and status == "running":
+            self._wait_for("sharepoint_download", "completed", self.TIMEOUT_SHAREPOINT_DOWNLOAD)
+        elif phase == "sharepoint_download" and status == "completed":
             self._wait_for("arango_sync", "completed", self.TIMEOUT_ARANGO)
         elif phase == "arango_sync" and status == "completed":
             self._start_postgis_pause()
@@ -153,23 +152,13 @@ class PipelineOrchestrator:
                 "postgis_sync_running", "completed", self.TIMEOUT_POSTGIS_RESUME
             )
         elif phase == "postgis_sync_running" and status == "completed":
-            self._start_drive_upload()
-        elif phase == "drive_upload" and status == "completed":
-            # Signal Power Automate that the overview is ready by uploading the
-            # drive_to_sharepoint.starting marker (Power Automate then performs the
-            # SharePoint step and places the .completed marker we consume below).
-            if not self._find_drive_marker("drive_to_sharepoint", "starting"):
-                if self._create_drive_marker("drive_to_sharepoint", "starting"):
-                    self.pipeline.update(
-                        "drive_to_sharepoint", "starting",
-                        "Marker geüpload; wacht op Power Automate",
-                    )
-            self._check_drive_to_sharepoint_marker()
-        elif phase == "drive_to_sharepoint":
-            # Keep polling for the .completed marker Power Automate places after the
-            # SharePoint step. Without this branch the orchestrator would set the
-            # drive_to_sharepoint phase once and never re-check for completion.
-            self._check_drive_to_sharepoint_marker()
+            self._start_sharepoint_upload()
+        elif phase == "sharepoint_upload" and status == "starting":
+            self.pipeline.update(
+                "sharepoint_upload", "running", "SharePoint upload gestart"
+            )
+        elif phase == "sharepoint_upload" and status == "running":
+            self._wait_for("sharepoint_upload", "completed", self.TIMEOUT_SHAREPOINT_UPLOAD)
 
     def _is_waiting(self):
         return self._wait_phase is not None
@@ -196,7 +185,7 @@ class PipelineOrchestrator:
         """Gebruik de juiste timeout-behandeling per fase.
 
         - postgis_sync_paused: gaat verder zonder pauze (per gebruikerspecificatie)
-        - postgis_sync_running: gaat verder naar drive_upload
+        - postgis_sync_running: gaat verder naar sharepoint_upload
         - arango_sync: zet op failed (veiligheids-net als RSA crash)
         - rsa_queries: zet op failed (RSA zou self-timeout als time-out moeten rapporteren)
         """
@@ -223,60 +212,32 @@ class PipelineOrchestrator:
         self._wait_deadline = 0
         self._wait_timeout = 0
 
-    def _check_sharepoint_marker(self):
-        found = self._find_drive_marker("sharepoint_to_drive", "running")
-        if found:
-            running_marker, _ = found
-            state = self.pipeline.get()
-            if state and state.get("phase") == "idle" and state.get("status") == "completed":
-                self._clear_history()
-            self.pipeline.update(
-                "sharepoint_to_drive", "running", "Marker gedetecteerd"
-            )
-            logging.info("SharePoint marker gedetecteerd: running")
-            self._delete_drive_marker(running_marker)
-        found = self._find_drive_marker("sharepoint_to_drive", "completed")
-        if found:
-            completed_marker, _ = found
-            self.pipeline.update(
-                "sharepoint_to_drive", "completed", "Marker gedetecteerd"
-            )
-            logging.info("SharePoint marker gedetecteerd: completed")
-            self._delete_drive_marker(completed_marker)
+    def _check_sharepoint_download_time(self):
+        """Start sharepoint_download at the configured hour if not already done today."""
+        now_local = datetime.now(LOCAL_TZ)
+        if now_local.hour != SHAREPOINT_DOWNLOAD_HOUR:
+            return
+        if self._last_download_date == now_local.date():
+            return
+        state = self.pipeline.get()
+        if state and state.get("phase") == "sharepoint_download" and state.get("status") == "completed":
+            self._last_download_date = now_local.date()
+            return
+        self._last_download_date = now_local.date()
+        self._start_sharepoint_download()
+        logging.info("SharePoint download gestart op %02d:00", SHAREPOINT_DOWNLOAD_HOUR)
 
-    def _check_drive_to_sharepoint_marker(self):
-        found = self._find_drive_marker("drive_to_sharepoint", "completed")
-        if found:
-            marker, _ = found
-            # also remove the .starting marker we uploaded earlier, if still present
-            starting_found = self._find_drive_marker("drive_to_sharepoint", "starting")
-            starting_marker = starting_found[0] if starting_found else None
-            if starting_marker:
-                self._delete_drive_marker(starting_marker)
-            self.pipeline.update(
-                "drive_to_sharepoint", "starting", "Drive → SharePoint starten"
-            )
-            logging.info("Drive → SharePoint marker gedetecteerd")
-            self.pipeline.update(
-                "drive_to_sharepoint", "running", "Power Automate bezig"
-            )
-            self.pipeline.update(
-                "drive_to_sharepoint", "completed", "Marker gedetecteerd"
-            )
-            logging.info("Drive → SharePoint voltooid")
-            self._delete_drive_marker(marker)
+    def _start_sharepoint_download(self):
+        self.pipeline.update("sharepoint_download", "starting", "SharePoint download starten")
+        logging.info("SharePoint download starten")
+        self.pipeline.update("sharepoint_download", "running", "SharePoint download gestart")
+        logging.info("SharePoint download gestart")
 
-    def _start_drive_download(self):
-        self.pipeline.update("drive_download", "starting", "Drive download starten")
-        logging.info("Drive download starten")
-        self.pipeline.update("drive_download", "running", "Drive download gestart")
-        logging.info("Drive download gestart")
-
-    def _start_drive_upload(self):
-        self.pipeline.update("drive_upload", "starting", "Drive upload starten")
-        logging.info("Drive upload starten")
-        self.pipeline.update("drive_upload", "running", "Drive upload gestart")
-        logging.info("Drive upload gestart")
+    def _start_sharepoint_upload(self):
+        self.pipeline.update("sharepoint_upload", "starting", "SharePoint upload starten")
+        logging.info("SharePoint upload starten")
+        self.pipeline.update("sharepoint_upload", "running", "SharePoint upload gestart")
+        logging.info("SharePoint upload gestart")
 
     def _start_postgis_pause(self):
         self.pipeline.update(
@@ -364,133 +325,6 @@ class PipelineOrchestrator:
 
     def _clear_history(self):
         self.pipeline.clear_history()
-
-    def _load_config(self):
-        if not CONFIG_PATH.exists():
-            return None
-        try:
-            with CONFIG_PATH.open("r", encoding="utf-8") as f:
-                return json.load(f)
-        except Exception:
-            return None
-
-    def _load_drive_config(self):
-        cfg = self._load_config()
-        if not cfg:
-            return None
-        drive = cfg.get("drive", {})
-        if not drive:
-            return None
-        return drive
-
-    def _get_drive_service(self):
-        from google.auth.transport.requests import Request
-        from google_auth_oauthlib.flow import InstalledAppFlow
-        from googleapiclient.discovery import build
-
-        drive_cfg = self._load_drive_config()
-        if not drive_cfg:
-            return None
-        creds_file = drive_cfg.get("service_account_file") or drive_cfg.get("credentials_file")
-        if not creds_file or not Path(creds_file).is_file():
-            return None
-
-        token_path = Path(drive_cfg.get("token_file", str(DB_PATH.parent / "gdrive_token.pkl")))
-        creds = None
-        if token_path.exists():
-            with open(token_path, "rb") as fh:
-                import pickle
-                creds = pickle.load(fh)
-            if creds.expired and creds.refresh_token:
-                creds.refresh(Request())
-                with open(token_path, "wb") as fh:
-                    pickle.dump(creds, fh)
-
-        if not creds or not creds.valid:
-            flow = InstalledAppFlow.from_client_secrets_file(creds_file, ["https://www.googleapis.com/auth/drive"])
-            creds = flow.run_local_server(port=0)
-            token_path.parent.mkdir(parents=True, exist_ok=True)
-            with open(token_path, "wb") as fh:
-                import pickle
-                pickle.dump(creds, fh)
-
-        return build("drive", "v3", credentials=creds)
-
-    def _find_drive_marker(self, phase, expected_status):
-        service = self._get_drive_service()
-        if not service:
-            return None
-        drive_cfg = self._load_drive_config() or {}
-        folder_id = drive_cfg.get("folder_id")
-        if not folder_id:
-            return None
-        # Markers are named "<yyyy-mm-dd>_<phase>.<status>" using the local date, so
-        # only consider today's markers (avoids acting on stale markers from prior days).
-        today = datetime.now(LOCAL_TZ).strftime("%Y-%m-%d")
-        try:
-            query = f"'{folder_id}' in parents and trashed = false"
-            results = service.files().list(q=query, fields="files(id, name)").execute()
-            for f in results.get("files", []):
-                name = f["name"]
-                if "_" not in name:
-                    continue
-                base, ext = name.rsplit(".", 1)
-                parts = base.split("_", 1)
-                if len(parts) != 2:
-                    continue
-                if parts[0] != today:
-                    continue
-                file_phase, file_status = parts[1], ext
-                if file_phase == phase and file_status == expected_status:
-                    return f["id"], name
-        except Exception:
-            pass
-        return None
-
-    def _delete_drive_marker(self, file_id):
-        service = self._get_drive_service()
-        if not service or not file_id:
-            return
-        try:
-            service.files().delete(fileId=file_id).execute()
-        except Exception:
-            pass
-
-    def _create_drive_marker(self, phase, status):
-        """Upload an empty marker file ``<prefix>_<phase>.<status>`` to the Drive folder.
-
-        Used to signal Power Automate that a pipeline step is starting (e.g.
-        ``rsa_drive_to_sharepoint.starting``), so it can perform the SharePoint side
-        and place the corresponding ``.completed`` marker. Returns True on success.
-        """
-        service = self._get_drive_service()
-        if not service:
-            return False
-        drive_cfg = self._load_drive_config() or {}
-        folder_id = drive_cfg.get("folder_id")
-        if not folder_id:
-            return False
-        # Marker filename is "<yyyy-mm-dd>_<phase>.<status>" using the local date,
-        # matching the convention Power Automate uses (e.g. "2026-08-31_drive_to_sharepoint.starting").
-        # Derived from the clock so it is always correct, also after a restart.
-        prefix = datetime.now(LOCAL_TZ).strftime("%Y-%m-%d")
-        name = f"{prefix}_{phase}.{status}"
-        try:
-            import io
-
-            from googleapiclient.http import MediaIoBaseUpload
-
-            media = MediaIoBaseUpload(io.BytesIO(b""), mimetype="text/plain", resumable=False)
-            service.files().create(
-                body={"name": name, "parents": [folder_id]},
-                media_body=media,
-                fields="id",
-            ).execute()
-            logging.info("Drive marker aangemaakt: %s", name)
-            return True
-        except Exception as exc:
-            logging.error("Fout bij aanmaken drive marker %s: %s", name, exc)
-            return False
 
 
 @asynccontextmanager
