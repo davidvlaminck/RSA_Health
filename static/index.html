@@ -525,14 +525,12 @@
 
         const PIPELINE_STEPS = [
             { id: 'idle', phaseIds: ['idle'], label: 'Idle' },
-            { id: 'sharepoint_to_drive', phaseIds: ['sharepoint_to_drive'], label: 'SP → Drive' },
-            { id: 'drive_download', phaseIds: ['drive_download'], label: 'Drive Download' },
+            { id: 'sharepoint_download', phaseIds: ['sharepoint_download'], label: 'SharePoint Download' },
             { id: 'arango_sync', phaseIds: ['arango_sync'], label: 'Arango Sync' },
             { id: 'postgis_sync_pausing', phaseIds: ['postgis_sync_pausing', 'postgis_sync_paused'], label: 'PostGIS Pauzeren' },
             { id: 'rsa_queries', phaseIds: ['rsa_queries'], label: 'RSA Queries' },
             { id: 'postgis_sync_resuming', phaseIds: ['postgis_sync_resuming', 'postgis_sync_running'], label: 'PostGIS Hervatten' },
-            { id: 'drive_upload', phaseIds: ['drive_upload'], label: 'Drive Upload' },
-            { id: 'drive_to_sharepoint', phaseIds: ['drive_to_sharepoint'], label: 'Drive → SP' },
+            { id: 'sharepoint_upload', phaseIds: ['sharepoint_upload'], label: 'SharePoint Upload' },
         ];
 
         function getCurrentDisplayStepIndex(phase) {
