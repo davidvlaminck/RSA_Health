@@ -4,6 +4,11 @@ This repository serves two main goals:
 
 1. **Health page and API** — It exposes a health endpoint that serves a web page showing server health parameters, as well as an API endpoint that returns those parameters and their values in JSON format so they can be fetched programmatically.
 
+Use this command to make a tunnel and go to http://localhost:8000/ to access the page
+```bash
+ssh -N -L 8000:127.0.0.1:8000 deploy@46.224.29.60
+```
+
 2. **Pipeline orchestration** — It coordinates a nightly data pipeline by tracking the status of every phase in a central SQLite database and signaling independent services when to start, pause, or resume.
 
 ## Kernconcept
